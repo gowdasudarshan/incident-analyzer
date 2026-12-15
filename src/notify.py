@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 from decimal import Decimal
 from typing import Any
 
@@ -145,14 +145,25 @@ def send_slack_alert(
         )
     }
 
-    req = urllib.request.Request(
-        webhook_url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+    parsed = urllib.parse.urlparse(webhook_url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        return {"sent": False, "reason": "Invalid Slack webhook URL scheme"}
+
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+
+    conn = http.client.HTTPSConnection(parsed.netloc, timeout=5)
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            return {"sent": True, "status": resp.status}
-    except urllib.error.URLError as exc:
+        conn.request(
+            "POST",
+            path,
+            body=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        return {"sent": 200 <= resp.status < 300, "status": resp.status}
+    except (http.client.HTTPException, OSError) as exc:
         return {"sent": False, "reason": str(exc)}
+    finally:
+        conn.close()
