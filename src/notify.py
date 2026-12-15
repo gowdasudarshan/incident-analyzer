@@ -116,6 +116,85 @@ def _get_slack_webhook(ssm_client: Any | None = None) -> str | None:
         return None
 
 
+def _format_list(items: list[str] | None, empty_fallback: str) -> str:
+    if not items:
+        return f"  - {empty_fallback}"
+    return "\n".join(f"  {idx}. {item}" for idx, item in enumerate(items, start=1))
+
+
+def send_email_rca(
+    incident_context: dict[str, Any],
+    analysis_result: dict[str, Any],
+    sns_client: Any | None = None,
+) -> dict[str, Any]:
+    """Publish a detailed RCA and remediation email via the dedicated SNS RCA topic."""
+    topic_arn = os.getenv("RCA_EMAIL_TOPIC_ARN", "").strip()
+    if not topic_arn:
+        return {"sent": False, "reason": "RCA_EMAIL_TOPIC_ARN not configured"}
+
+    analysis = analysis_result.get("analysis", {})
+    telemetry = analysis_result.get("telemetry", {})
+    alarm_name = incident_context.get("alarm_name", "unknown")
+    severity = str(analysis.get("severity", "unknown")).upper()
+
+    subject = f"[{severity}] AWS RCA: {alarm_name}"[:100]
+    fixes = analysis.get("immediate_fix") or analysis.get("next_steps") or []
+    preventive = analysis.get("preventive_actions") or []
+    evidence = analysis.get("evidence") or []
+    changes = incident_context.get("recent_cloudtrail_changes") or []
+    change_lines = [
+        f"{c.get('time', '')} {c.get('event', '')} by {c.get('user', 'unknown')}"
+        for c in changes
+        if "event" in c
+    ]
+
+    body = "\n".join(
+        [
+            "============================================================",
+            f"AWS INCIDENT ROOT CAUSE ANALYSIS [{severity}]",
+            "============================================================",
+            f"Alarm Name   : {alarm_name}",
+            f"Time (UTC)   : {incident_context.get('state_change_time', '-')}",
+            f"Impact       : {analysis.get('impact', '-')}",
+            f"Confidence   : {analysis.get('confidence', '-')}",
+            f"Alarm Reason : {incident_context.get('reason', '-')}",
+            "",
+            "1. EXECUTIVE SUMMARY",
+            f"  {analysis.get('summary') or analysis.get('root_cause', '-')}",
+            "",
+            "2. DETAILED ROOT CAUSE",
+            f"  {analysis.get('root_cause', '-')}",
+            "",
+            "3. IMMEDIATE FIX / REMEDIATION",
+            _format_list(fixes, "Inspect CloudWatch Logs manually for the alarm window."),
+            "",
+            "4. PREVENTIVE ACTIONS",
+            _format_list(preventive, "Review monitoring thresholds and error handling."),
+            "",
+            "5. SUPPORTING EVIDENCE (REDACTED LOGS & METRICS)",
+            _format_list(evidence, "No matching critical log lines found."),
+            "",
+            "6. RECENT AWS CHANGES (CLOUDTRAIL -60m)",
+            _format_list(change_lines, "No mutating CloudTrail events detected in window."),
+            "",
+            "------------------------------------------------------------",
+            (
+                f"AI Telemetry: model={telemetry.get('model_id')} | "
+                f"tokens={telemetry.get('input_tokens', 0)}+{telemetry.get('output_tokens', 0)} | "
+                f"cost=${telemetry.get('estimated_cost_usd', 0):.6f} | "
+                f"latency={telemetry.get('latency_ms', 0)}ms"
+            ),
+        ]
+    )
+
+    client = sns_client or boto3.client("sns")
+    try:
+        resp = client.publish(TopicArn=topic_arn, Subject=subject, Message=body)
+        return {"sent": True, "message_id": resp.get("MessageId")}
+    except (ClientError, BotoCoreError) as exc:
+        return {"sent": False, "reason": str(exc)}
+
+
 def send_slack_alert(
     incident_context: dict[str, Any],
     analysis_result: dict[str, Any],
@@ -128,7 +207,8 @@ def send_slack_alert(
 
     analysis = analysis_result.get("analysis", {})
     telemetry = analysis_result.get("telemetry", {})
-    steps = "\n".join(f"• {s}" for s in analysis.get("next_steps", [])[:4]) or "• Inspect logs"
+    fixes = analysis.get("immediate_fix") or analysis.get("next_steps") or []
+    steps = "\n".join(f"• {s}" for s in fixes[:4]) or "• Inspect logs"
     evidence = "\n".join(f"`{e}`" for e in analysis.get("evidence", [])[:3]) or "_No log lines matched_"
 
     payload = {

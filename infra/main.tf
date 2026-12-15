@@ -49,6 +49,18 @@ resource "aws_ssm_parameter" "slack_webhook" {
   }
 }
 
+# --- Outbound RCA Email Notification Topic (separate from alarms topic to prevent loops) ---
+resource "aws_sns_topic" "rca_reports" {
+  name = "${var.project_name}-rca-reports"
+}
+
+resource "aws_sns_topic_subscription" "rca_email" {
+  count     = var.rca_alert_email != "" ? 1 : 0
+  topic_arn = aws_sns_topic.rca_reports.arn
+  protocol  = "email"
+  endpoint  = var.rca_alert_email
+}
+
 # --- SNS -> SQS (15s delay + DLQ) -> Analyzer Lambda ---
 resource "aws_sns_topic" "alarms" {
   name = "${var.project_name}-alarms"
@@ -178,6 +190,12 @@ data "aws_iam_policy_document" "analyzer_least_privilege" {
     ]
     resources = [aws_sqs_queue.alarm_queue.arn]
   }
+
+  statement {
+    effect    = "Allow"
+    actions   = ["sns:Publish"]
+    resources = [aws_sns_topic.rca_reports.arn]
+  }
 }
 
 resource "aws_iam_role_policy" "analyzer" {
@@ -202,6 +220,7 @@ resource "aws_lambda_function" "analyzer" {
       BEDROCK_MODEL_ID    = var.bedrock_model_id
       DYNAMODB_TABLE      = aws_dynamodb_table.incidents.name
       SLACK_WEBHOOK_PARAM = aws_ssm_parameter.slack_webhook.name
+      RCA_EMAIL_TOPIC_ARN = aws_sns_topic.rca_reports.arn
       DEFAULT_LOG_GROUP   = aws_cloudwatch_log_group.victim.name
     }
   }

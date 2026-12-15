@@ -35,30 +35,48 @@ ANALYSIS_TOOL_SPEC: dict[str, Any] = {
                                 "type": "string",
                                 "enum": ["critical", "high", "medium", "low"],
                             },
+                            "summary": {
+                                "type": "string",
+                                "description": "2-sentence executive summary of the incident and impact.",
+                            },
                             "root_cause": {
                                 "type": "string",
-                                "description": "Concise technical root cause grounded in logs/metrics.",
+                                "description": "Detailed technical root cause grounded strictly in logs, metrics, and CloudTrail.",
                             },
                             "evidence": {
                                 "type": "array",
                                 "items": {"type": "string"},
-                                "description": "Exact log snippets, timestamps, or CloudTrail events.",
+                                "description": "Exact log lines, stack traces, timestamps, or CloudTrail events.",
                             },
                             "impact": {
                                 "type": "string",
-                                "description": "What service/workload is impacted.",
+                                "description": "Which service, function, or workflow is impacted and how.",
                             },
                             "confidence": {
                                 "type": "string",
                                 "enum": ["high", "medium", "low"],
                             },
-                            "next_steps": {
+                            "immediate_fix": {
                                 "type": "array",
                                 "items": {"type": "string"},
-                                "description": "Ordered actionable remediation steps.",
+                                "description": "Exact step-by-step fix (commands, config/code changes) to resolve the incident now.",
+                            },
+                            "preventive_actions": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": "Long-term architectural or monitoring improvements to prevent recurrence.",
                             },
                         },
-                        "required": ["severity", "root_cause", "evidence", "impact", "confidence", "next_steps"],
+                        "required": [
+                            "severity",
+                            "summary",
+                            "root_cause",
+                            "evidence",
+                            "impact",
+                            "confidence",
+                            "immediate_fix",
+                            "preventive_actions",
+                        ],
                     }
                 },
             }
@@ -131,7 +149,7 @@ def analyze_incident(
             system=[{"text": SYSTEM_PROMPT}],
             messages=[{"role": "user", "content": [{"text": user_message}]}],
             toolConfig=ANALYSIS_TOOL_SPEC,
-            inferenceConfig={"temperature": 0.1, "maxTokens": 800},
+            inferenceConfig={"temperature": 0.1, "maxTokens": 1200},
         )
         latency_ms = int((time.monotonic() - start) * 1000)
         usage = response.get("usage", {})
@@ -154,11 +172,13 @@ def analyze_incident(
         return {
             "analysis": {
                 "severity": "high",
+                "summary": f"Automated Bedrock RCA was unavailable ({exc}); raw critical logs attached.",
                 "root_cause": f"Bedrock analysis unavailable: {exc}",
                 "evidence": incident_context.get("log_evidence", {}).get("logs", [])[:3],
                 "impact": incident_context.get("alarm_name", "unknown"),
                 "confidence": "low",
-                "next_steps": ["Verify Bedrock model access/permissions and inspect attached log lines."],
+                "immediate_fix": ["Inspect the attached log lines and verify Bedrock model access/permissions."],
+                "preventive_actions": ["Configure a DLQ alarm and verify Bedrock access in target region."],
             },
             "telemetry": {
                 "model_id": resolved_model,

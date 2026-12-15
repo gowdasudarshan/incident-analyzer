@@ -16,6 +16,7 @@ if str(SRC_DIR) not in sys.path:
 import analyze  # noqa: E402
 import enrich  # noqa: E402
 import handler  # noqa: E402
+import notify  # noqa: E402
 
 
 def test_redact_secrets_masks_credentials_and_tokens() -> None:
@@ -78,11 +79,13 @@ def test_analyze_incident_extracts_tool_use() -> None:
                             "name": "record_incident_analysis",
                             "input": {
                                 "severity": "critical",
+                                "summary": "Checkout Lambda failed due to RDS pool exhaustion.",
                                 "root_cause": "Database connection pool exhausted",
                                 "evidence": ["CRITICAL: Database connection pool exhausted"],
                                 "impact": "Checkout Lambda failing",
                                 "confidence": "high",
-                                "next_steps": ["Check RDS max_connections and Security Group"],
+                                "immediate_fix": ["Check RDS max_connections and Security Group"],
+                                "preventive_actions": ["Enable RDS Proxy connection pooling"],
                             },
                         }
                     }
@@ -128,9 +131,46 @@ def test_lambda_handler_sqs_envelope_and_self_guard() -> None:
         patch("enrich.build_incident_context", return_value={"alarm_name": "victim-app-errors", "log_evidence": {"line_count": 1, "logs": ["CRITICAL"]}}),
         patch("analyze.analyze_incident", return_value={"analysis": {"severity": "high", "root_cause": "DB timeout"}, "telemetry": {"model_id": "amazon.nova-micro-v1:0"}}),
         patch("notify.save_incident_record", return_value={"saved": True}),
+        patch("notify.send_email_rca", return_value={"sent": True, "message_id": "msg-1"}),
         patch("notify.send_slack_alert", return_value={"sent": False}),
     ):
         res = handler.lambda_handler(sqs_event, other_ctx)
         assert res["processed_count"] == 1
         assert res["results"][0]["status"] == "analyzed"
         assert res["results"][0]["dynamodb"]["saved"] is True
+        assert res["results"][0]["email"]["sent"] is True
+
+
+def test_lambda_handler_ignores_ok_recovery_state() -> None:
+    ok_event = {"AlarmName": "victim-app-errors", "NewStateValue": "OK"}
+    res = handler.lambda_handler(ok_event)
+    assert res["results"][0]["status"] == "ignored_ok"
+
+
+def test_send_email_rca_formats_subject_and_fix(monkeypatch: object) -> None:
+    monkeypatch.setenv("RCA_EMAIL_TOPIC_ARN", "arn:aws:sns:us-east-1:123456789012:rca-reports")  # type: ignore[attr-defined]
+    mock_sns = MagicMock()
+    mock_sns.publish.return_value = {"MessageId": "abc-123"}
+
+    res = notify.send_email_rca(
+        {"alarm_name": "a" * 120, "state_change_time": "2026-12-15T06:00:00Z", "reason": "Errors >= 1"},
+        {
+            "analysis": {
+                "severity": "critical",
+                "summary": "API token rejected.",
+                "root_cause": "Upstream payment API returned 401.",
+                "immediate_fix": ["Rotate payment API key in Secrets Manager."],
+                "preventive_actions": ["Alert on token expiry 7 days early."],
+                "evidence": ["ERROR: 401 Unauthorized"],
+                "impact": "Checkout Lambda",
+                "confidence": "high",
+            },
+            "telemetry": {"model_id": "amazon.nova-micro-v1:0", "input_tokens": 100, "output_tokens": 50, "estimated_cost_usd": 0.00001, "latency_ms": 900},
+        },
+        sns_client=mock_sns,
+    )
+    assert res["sent"] is True
+    call_kwargs = mock_sns.publish.call_args.kwargs
+    assert len(call_kwargs["Subject"]) <= 100
+    assert "IMMEDIATE FIX / REMEDIATION" in call_kwargs["Message"]
+    assert "Rotate payment API key" in call_kwargs["Message"]

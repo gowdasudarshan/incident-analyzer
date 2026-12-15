@@ -98,4 +98,5 @@ jobs:
           terraform validate
           terraform apply -auto-approve \
             -var="aws_region=${{ vars.AWS_REGION || 'us-east-1' }}" \
-            -var="bedrock_model_id=${{ vars.BEDROCK_MODEL_ID || 'amazon.nova-micro-v1:0' }}"
+            -var="bedrock_model_id=${{ vars.BEDROCK_MODEL_ID || 'amazon.nova-micro-v1:0' }}" \
+            -var="rca_alert_email=${{ vars.RCA_ALERT_EMAIL || '' }}"

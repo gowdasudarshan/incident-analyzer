@@ -21,3 +21,9 @@ variable "reserved_concurrency" {
   type        = number
   default     = -1
 }
+
+variable "rca_alert_email" {
+  description = "Email address to receive detailed RCA and remediation reports via SNS"
+  type        = string
+  default     = ""
+}

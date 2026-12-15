@@ -58,6 +58,12 @@ def lambda_handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]
 
     for alarm in alarms:
         alarm_name = alarm.get("AlarmName", "unknown")
+        new_state = alarm.get("NewStateValue", "ALARM")
+
+        if new_state != "ALARM":
+            logger.info("Ignoring non-ALARM state (%s) for %s.", new_state, alarm_name)
+            processed.append({"alarm": alarm_name, "status": f"ignored_{new_state.lower()}"})
+            continue
 
         if _is_self_alarm(alarm, context):
             logger.warning("Ignoring self-triggered alarm for %s to prevent recursion.", alarm_name)
@@ -72,6 +78,7 @@ def lambda_handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]
         incident_ctx = enrich.build_incident_context(alarm)
         analysis_res = analyze.analyze_incident(incident_ctx)
         ddb_res = notify.save_incident_record(incident_ctx, analysis_res)
+        email_res = notify.send_email_rca(incident_ctx, analysis_res)
         slack_res = notify.send_slack_alert(incident_ctx, analysis_res)
 
         logger.info("Completed RCA for %s: %s", alarm_name, json.dumps(analysis_res.get("telemetry", {})))
@@ -82,6 +89,7 @@ def lambda_handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]
                 "analysis": analysis_res["analysis"],
                 "telemetry": analysis_res["telemetry"],
                 "dynamodb": ddb_res,
+                "email": email_res,
                 "slack": slack_res,
             }
         )

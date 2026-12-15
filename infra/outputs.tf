@@ -17,3 +17,7 @@ output "dynamodb_table_name" {
 output "slack_webhook_ssm_param" {
   value = aws_ssm_parameter.slack_webhook.name
 }
+
+output "rca_reports_topic_arn" {
+  value = aws_sns_topic.rca_reports.arn
+}
