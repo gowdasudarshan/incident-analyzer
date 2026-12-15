@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Terraform & Build artifacts
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+dist/
+*.zip
+
+# Secrets & IDE
+.env
+.env.*
+.vscode/
+.idea/

@@ -1,0 +1,10 @@
+{
+  "Records": [
+    {
+      "Sns": {
+        "Type": "Notification",
+        "Message": "{\"AlarmName\":\"victim-app-errors\",\"NewStateValue\":\"ALARM\",\"NewStateReason\":\"Threshold Crossed: 1 datapoint [2.0 (04/12/26 06:00:00)] was greater than or equal to the threshold (1.0).\",\"StateChangeTime\":\"2026-12-04T06:00:00.000+0000\",\"Trigger\":{\"MetricName\":\"Errors\",\"Namespace\":\"AWS/Lambda\",\"Statistic\":\"SUM\",\"Dimensions\":[{\"name\":\"FunctionName\",\"value\":\"incident-analyzer-victim\"}]}}"
+      }
+    }
+  ]
+}

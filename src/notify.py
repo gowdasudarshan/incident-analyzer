@@ -1,0 +1,158 @@
+"""Persistence (DynamoDB with deduplication & TTL) and Slack notification via SSM Parameter Store."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from decimal import Decimal
+from typing import Any
+
+import boto3
+from botocore.exceptions import BotoCoreError, ClientError
+
+_SLACK_WEBHOOK_CACHE: str | None = None
+
+
+def _to_dynamodb_compatible(obj: Any) -> Any:
+    """Convert floats recursively to Decimal for DynamoDB resource Table.put_item."""
+    if isinstance(obj, float):
+        return Decimal(str(obj))
+    if isinstance(obj, dict):
+        return {k: _to_dynamodb_compatible(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_to_dynamodb_compatible(v) for v in obj]
+    return obj
+
+
+def dedupe_bucket(alarm_name: str, window_seconds: int = 900) -> str:
+    """Return a deterministic deduplication key for an alarm within a time window."""
+    bucket = int(time.time() // window_seconds)
+    return f"DEDUPE#{alarm_name}#{bucket}"
+
+
+def is_duplicate_incident(
+    alarm_name: str,
+    table_name: str | None = None,
+    dynamodb_resource: Any | None = None,
+) -> bool:
+    """Return True if this alarm was already analyzed in the current dedupe window."""
+    tbl_name = table_name or os.getenv("DYNAMODB_TABLE", "").strip()
+    if not tbl_name:
+        return False
+
+    ddb = dynamodb_resource or boto3.resource("dynamodb")
+    table = ddb.Table(tbl_name)
+    pk = dedupe_bucket(alarm_name)
+    try:
+        resp = table.get_item(Key={"pk": pk, "sk": "LOCK"})
+        return "Item" in resp
+    except (ClientError, BotoCoreError):
+        return False
+
+
+def save_incident_record(
+    incident_context: dict[str, Any],
+    analysis_result: dict[str, Any],
+    table_name: str | None = None,
+    dynamodb_resource: Any | None = None,
+) -> dict[str, Any]:
+    """Persist the incident analysis + token telemetry and record a 15-minute dedupe key."""
+    tbl_name = table_name or os.getenv("DYNAMODB_TABLE", "").strip()
+    if not tbl_name:
+        return {"saved": False, "reason": "DYNAMODB_TABLE not configured"}
+
+    ddb = dynamodb_resource or boto3.resource("dynamodb")
+    table = ddb.Table(tbl_name)
+
+    alarm_name = incident_context.get("alarm_name", "unknown")
+    now = int(time.time())
+    incident_item = _to_dynamodb_compatible(
+        {
+            "pk": f"INCIDENT#{alarm_name}",
+            "sk": f"TS#{incident_context.get('state_change_time', now)}",
+            "alarm_name": alarm_name,
+            "reason": incident_context.get("reason", ""),
+            "analysis": analysis_result.get("analysis", {}),
+            "telemetry": analysis_result.get("telemetry", {}),
+            "log_line_count": incident_context.get("log_evidence", {}).get("line_count", 0),
+            "expires_at": now + 30 * 86400,
+        }
+    )
+
+    dedupe_item = {
+        "pk": dedupe_bucket(alarm_name),
+        "sk": "LOCK",
+        "expires_at": now + 86400,
+    }
+
+    table.put_item(Item=incident_item)
+    table.put_item(Item=dedupe_item)
+    return {"saved": True, "pk": incident_item["pk"], "sk": incident_item["sk"]}
+
+
+def _get_slack_webhook(ssm_client: Any | None = None) -> str | None:
+    """Load Slack webhook URL from SSM Parameter Store (cached across warm invocations)."""
+    global _SLACK_WEBHOOK_CACHE
+    if _SLACK_WEBHOOK_CACHE is not None:
+        return _SLACK_WEBHOOK_CACHE or None
+
+    param_name = os.getenv("SLACK_WEBHOOK_PARAM", "").strip()
+    if not param_name:
+        return None
+
+    client = ssm_client or boto3.client("ssm")
+    try:
+        resp = client.get_parameter(Name=param_name, WithDecryption=True)
+        value = resp.get("Parameter", {}).get("Value", "").strip()
+        if not value or value.upper() == "DISABLED" or not value.startswith("https://"):
+            _SLACK_WEBHOOK_CACHE = ""
+            return None
+        _SLACK_WEBHOOK_CACHE = value
+        return value
+    except (ClientError, BotoCoreError):
+        return None
+
+
+def send_slack_alert(
+    incident_context: dict[str, Any],
+    analysis_result: dict[str, Any],
+    ssm_client: Any | None = None,
+) -> dict[str, Any]:
+    """Post a formatted incident RCA summary to Slack if configured in SSM."""
+    webhook_url = _get_slack_webhook(ssm_client=ssm_client)
+    if not webhook_url:
+        return {"sent": False, "reason": "Slack webhook disabled or not configured"}
+
+    analysis = analysis_result.get("analysis", {})
+    telemetry = analysis_result.get("telemetry", {})
+    steps = "\n".join(f"• {s}" for s in analysis.get("next_steps", [])[:4]) or "• Inspect logs"
+    evidence = "\n".join(f"`{e}`" for e in analysis.get("evidence", [])[:3]) or "_No log lines matched_"
+
+    payload = {
+        "text": (
+            f"*[{analysis.get('severity', 'unknown').upper()}] AWS Incident: "
+            f"{incident_context.get('alarm_name', 'unknown')}*\n"
+            f"*Root Cause:* {analysis.get('root_cause', '-')}\n"
+            f"*Impact:* {analysis.get('impact', '-')} | *Confidence:* {analysis.get('confidence', '-')}\n"
+            f"*Evidence:*\n{evidence}\n"
+            f"*Next Steps:*\n{steps}\n"
+            f"_Model: {telemetry.get('model_id')} | Tokens: {telemetry.get('input_tokens')}+"
+            f"{telemetry.get('output_tokens')} (~${telemetry.get('estimated_cost_usd', 0):.6f}) | "
+            f"{telemetry.get('latency_ms', 0)}ms_"
+        )
+    }
+
+    req = urllib.request.Request(
+        webhook_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return {"sent": True, "status": resp.status}
+    except urllib.error.URLError as exc:
+        return {"sent": False, "reason": str(exc)}
